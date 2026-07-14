@@ -3404,10 +3404,19 @@ impl PyProject {
     /// — dimensions, font size, colours, and the colormap — is a
     /// [`FigureStyle`] object passed as `style` (all its fields default when
     /// unset). `title` is an optional caption.
+    ///
+    /// `time_range=(start, end)` (seconds) crops the figure to that window —
+    /// the audio, tiers, and heatmaps are all restricted to it and the x-axis
+    /// reads in absolute file time; `None` renders the whole bundle. A window is
+    /// padded on each side before rendering: by default **5% of its width**
+    /// (floored to ~20 ms); pass `pad_percent` for a different fraction or
+    /// `pad_seconds` for an absolute margin (use `pad_seconds=0` for exactly
+    /// `[start, end]`). `pad_percent` and `pad_seconds` are mutually exclusive.
     #[pyo3(signature = (bundle_id, path, *, format="svg", tier_ids=None, title=None,
         waveform=true, spectrogram=true, f0=false, formants=false, intensity=false,
         mfcc=false, embedding_tier_id=None, f0_min_hz=None, f0_max_hz=None,
-        window_ms=25.0, hop_ms=5.0, dynamic_range_db=70.0, style=None))]
+        window_ms=25.0, hop_ms=5.0, dynamic_range_db=70.0,
+        time_range=None, pad_percent=None, pad_seconds=None, style=None))]
     #[allow(clippy::too_many_arguments)]
     fn export_figure(
         &self,
@@ -3428,9 +3437,28 @@ impl PyProject {
         window_ms: f32,
         hop_ms: f32,
         dynamic_range_db: f32,
+        time_range: Option<(f64, f64)>,
+        pad_percent: Option<f64>,
+        pad_seconds: Option<f64>,
         style: Option<PyFigureStyle>,
     ) -> PyResult<()> {
         let style = style.unwrap_or_default();
+        if pad_percent.is_some() && pad_seconds.is_some() {
+            return Err(PyValueError::new_err(
+                "pass at most one of pad_percent / pad_seconds",
+            ));
+        }
+        // Resolve the padded, absolute render window. Padding defaults to 5% of
+        // the window width; `pad_seconds=0` yields exactly `[start, end]`.
+        let time_range = time_range.map(|(a, b)| {
+            let (start, end) = (a.min(b), a.max(b));
+            let padding = match (pad_seconds, pad_percent) {
+                (Some(s), _) => sadda_engine::io::figure::FigurePadding::Seconds(s),
+                (_, Some(p)) => sadda_engine::io::figure::FigurePadding::Percent(p),
+                (None, None) => sadda_engine::io::figure::FigurePadding::default(),
+            };
+            padding.apply(start, end)
+        });
         let resolve_cmap = |name: &str| {
             sadda_engine::dsp::ColormapKind::from_name(name).ok_or_else(|| {
                 PyValueError::new_err(format!(
@@ -3472,6 +3500,7 @@ impl PyProject {
             heatmap_colormap,
             f0_min_hz,
             f0_max_hz,
+            time_range,
         };
         self.inner
             .export_figure(bundle_id, path, format, tier_ids.as_deref(), &opts)

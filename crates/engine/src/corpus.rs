@@ -5761,19 +5761,79 @@ impl Project {
         opts: &crate::io::figure::FigureExportOptions,
     ) -> Result<crate::io::figure::FigureSpec> {
         let audio = self.load_audio(bundle_id)?;
-        let samples: Vec<f32> = audio.mono_samples().collect();
+        let sr = audio.sample_rate;
+        let full: Vec<f32> = audio.mono_samples().collect();
+        let duration = if sr > 0 {
+            full.len() as f64 / sr as f64
+        } else {
+            0.0
+        };
+
+        // Resolve the render window. `None` (or a degenerate bundle) renders the
+        // whole file. A given window is clamped to `[0, duration]` and snapped to
+        // sample boundaries, so the sliced audio, the axis, the measure contours,
+        // and the cropped tiers all agree on where the window starts.
+        let window: Option<(f64, f64)> = match opts.time_range {
+            Some((a, b)) if sr > 0 && duration > 0.0 => {
+                let lo = a.clamp(0.0, duration);
+                let hi = b.clamp(0.0, duration);
+                let (lo, hi) = (lo.min(hi), lo.max(hi));
+                let s0 = (lo * sr as f64).round() as usize;
+                let s1 = ((hi * sr as f64).round() as usize).min(full.len());
+                let s0 = s0.min(s1);
+                Some((s0 as f64 / sr as f64, s1 as f64 / sr as f64))
+            }
+            _ => None,
+        };
+
+        let samples: &[f32] = match window {
+            Some((t0, t1)) => {
+                let s0 = (t0 * sr as f64).round() as usize;
+                let s1 = ((t1 * sr as f64).round() as usize).min(full.len());
+                &full[s0.min(s1)..s1]
+            }
+            None => &full[..],
+        };
+
         let tiers = self.gather_figure_tiers(bundle_id, tier_ids)?;
-        let mut spec = crate::io::figure::build_spec(&samples, audio.sample_rate, tiers, opts);
+        // Crop tiers (absolute times) to the window before assembly.
+        let tiers = match window {
+            Some((t0, t1)) => crate::io::figure::crop_tiers(tiers, t0, t1),
+            None => tiers,
+        };
+
+        let mut spec = crate::io::figure::build_spec(samples, sr, tiers, opts);
+
+        // `build_spec` treats the slice as a 0-based clip; shift its measure
+        // contours into absolute file time and stamp the absolute window so the
+        // axis reads in recording time and lines up with the tiers.
+        if let Some((t0, t1)) = window {
+            crate::io::figure::shift_spec_time(&mut spec, t0);
+            spec.time_range = (t0, t1.max(t0 + f64::MIN_POSITIVE));
+        }
 
         // The embedding heatmap needs tier data, which `build_spec` (pure) can't
-        // read — bake it here where the project is in hand.
+        // read — bake it here where the project is in hand. Its frames are
+        // uniform over `[0, duration]`, so window it to the same fraction of rows
+        // that the audio window covers, keeping it consistent with the other
+        // lanes.
         if let Some(tier_id) = opts.embedding_tier_id {
             let matrix = self.read_continuous_vector(tier_id)?;
             let (n_frames, n_dims) = (matrix.nrows(), matrix.ncols());
+            let (f_lo, f_hi) = match window {
+                Some((t0, t1)) if duration > 0.0 && n_frames > 0 => {
+                    let lo = ((t0 / duration) * n_frames as f64).floor() as usize;
+                    let hi = ((t1 / duration) * n_frames as f64).ceil() as usize;
+                    let lo = lo.min(n_frames);
+                    (lo, hi.clamp(lo, n_frames))
+                }
+                _ => (0, n_frames),
+            };
+            let win_frames = f_hi.saturating_sub(f_lo);
             if let Some(lane) = crate::io::figure::matrix_heatmap(
                 "embedding",
-                |f, d| matrix[[f, d]] as f32,
-                n_frames,
+                |f, d| matrix[[f_lo + f, d]] as f32,
+                win_frames,
                 n_dims,
                 opts.heatmap_cmap(),
                 &format!("d{}", n_dims.saturating_sub(1)),

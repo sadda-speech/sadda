@@ -1854,7 +1854,7 @@ class Project:
         its native rows (faithful, unlike the flattened CSV). If `tier_ids`
         is given, only those tiers are exported. Dense tiers are skipped.
         """
-    def export_figure(self, bundle_id: builtins.int, path: builtins.str | os.PathLike | pathlib.Path, *, format: builtins.str = 'svg', tier_ids: typing.Optional[typing.Sequence[builtins.int]] = None, title: typing.Optional[builtins.str] = None, waveform: builtins.bool = True, spectrogram: builtins.bool = True, f0: builtins.bool = False, formants: builtins.bool = False, intensity: builtins.bool = False, mfcc: builtins.bool = False, embedding_tier_id: typing.Optional[builtins.int] = None, f0_min_hz: typing.Optional[builtins.float] = None, f0_max_hz: typing.Optional[builtins.float] = None, window_ms: builtins.float = 25.0, hop_ms: builtins.float = 5.0, dynamic_range_db: builtins.float = 70.0, style: typing.Optional[FigureStyle] = None) -> None:
+    def export_figure(self, bundle_id: builtins.int, path: builtins.str | os.PathLike | pathlib.Path, *, format: builtins.str = 'svg', tier_ids: typing.Optional[typing.Sequence[builtins.int]] = None, title: typing.Optional[builtins.str] = None, waveform: builtins.bool = True, spectrogram: builtins.bool = True, f0: builtins.bool = False, formants: builtins.bool = False, intensity: builtins.bool = False, mfcc: builtins.bool = False, embedding_tier_id: typing.Optional[builtins.int] = None, f0_min_hz: typing.Optional[builtins.float] = None, f0_max_hz: typing.Optional[builtins.float] = None, window_ms: builtins.float = 25.0, hop_ms: builtins.float = 5.0, dynamic_range_db: builtins.float = 70.0, time_range: typing.Optional[tuple[builtins.float, builtins.float]] = None, pad_percent: typing.Optional[builtins.float] = None, pad_seconds: typing.Optional[builtins.float] = None, style: typing.Optional[FigureStyle] = None) -> None:
         r"""
         Exports a publication **figure** of `bundle_id` to `path` — a stacked
         waveform / spectrogram / annotation-tier figure sharing one time axis,
@@ -1878,6 +1878,14 @@ class Project:
         — dimensions, font size, colours, and the colormap — is a
         [`FigureStyle`] object passed as `style` (all its fields default when
         unset). `title` is an optional caption.
+        
+        `time_range=(start, end)` (seconds) crops the figure to that window —
+        the audio, tiers, and heatmaps are all restricted to it and the x-axis
+        reads in absolute file time; `None` renders the whole bundle. A window is
+        padded on each side before rendering: by default **5% of its width**
+        (floored to ~20 ms); pass `pad_percent` for a different fraction or
+        `pad_seconds` for an absolute margin (use `pad_seconds=0` for exactly
+        `[start, end]`). `pad_percent` and `pad_seconds` are mutually exclusive.
         """
     def import_csv(self, path: builtins.str | os.PathLike | pathlib.Path, bundle_id: builtins.int) -> builtins.list[builtins.int]:
         r"""

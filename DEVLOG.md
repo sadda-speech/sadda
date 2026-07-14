@@ -6,6 +6,48 @@ Newest entries at the top. Each entry is dated `YYYY-MM-DD` and tagged with a sh
 
 ---
 
+## 2026-07-14 — Figure export: time window (selection ± padding) + clipboard fix
+
+Two issues surfaced reviewing PR #36 (publication figure export):
+
+**1. Figures always covered the whole file, not the selection.** The time-window
+path was never built end to end — `FigureExportOptions` had no time field and
+`build_spec` hardcoded `time_range = (0, duration)`. Added it across all three
+surfaces:
+
+- **Engine.** New `FigureExportOptions.time_range: Option<(f64, f64)>` (an
+  absolute, already-padded window; `None` = whole bundle). `figure_spec_for_bundle`
+  now slices the audio to the window, keeps the **x-axis in absolute file time**
+  (so a region figure matches the on-screen ruler), and crops each dimension to
+  match: `crop_tiers` clamps interval boundaries / drops out-of-window points,
+  `shift_spec_time` translates the measure contours, and the embedding heatmap is
+  windowed to the same fraction of frames. `build_spec` still assembles the slice
+  as a 0-based clip (unchanged); the exporter shifts it into absolute time.
+- **Padding.** New `FigurePadding` — `Percent(frac)` (default **5%** of the
+  selection width, floored to 20 ms) or `Seconds(s)` (absolute) — resolved
+  caller-side into `time_range`.
+- **Python.** `export_figure(..., time_range=(start, end), pad_percent=, pad_seconds=)`.
+  Padding defaults to 5%; `pad_seconds=0` renders exactly `[start, end]`;
+  `pad_percent`/`pad_seconds` are mutually exclusive.
+- **GUI.** The figure now covers the **selection** (padded) when one exists, else
+  the **current view window**. A padding control (value + %/ms unit, persisted,
+  default 5%) sits in File ▸ Export next to a "Figure region: …" indicator.
+
+**2. Copy-figure-to-clipboard didn't work under WSL.** The action built a
+throwaway `arboard::Clipboard` per copy; on X11/Wayland (incl. WSLg) clipboard
+ownership belongs to the setting client, so dropping the handle immediately
+revoked the offer and a later paste found nothing (the text path works because it
+goes through eframe's long-lived clipboard). Now a **long-lived** `arboard::Clipboard`
+is held on the app (lazily created), and if `set_image` fails the figure PNG is
+**written to `exports/`** and the path reported — so the action never silently
+no-ops. Caveat: WSLg's Linux→Windows bridge has a spotty history with image
+formats even with a persistent owner; the fallback covers that case, and the
+clipboard-into-Windows path still wants confirming on a real WSL setup.
+
+Tests: 5 engine unit tests (padding math, tier crop, time shift) + 3 Python
+end-to-end tests (window crops tiers, padding widens the window, mutually-exclusive
+pad args).
+
 ## 2026-07-09 — Figure refinements (post-G-series)
 
 Picking off the figure-export backlog refinements. Running log:

@@ -230,3 +230,43 @@ def test_export_figure_rejects_unknown_colormap() -> None:
         out = Path(td) / "fig.svg"
         with pytest.raises(ValueError, match="unknown colormap"):
             proj.export_figure(bundle, out, style=sadda.FigureStyle(colormap="not-a-map"))
+
+
+def test_export_figure_time_range_crops_tiers() -> None:
+    """A `time_range` restricts the figure to that window: the `ɑː` interval is
+    inside it, while intervals/points outside are dropped. `pad_seconds=0`
+    renders exactly the requested `[start, end]`."""
+    with tempfile.TemporaryDirectory() as td:
+        proj, bundle = _project_with_annotated_bundle(Path(td))
+        out = Path(td) / "win.svg"
+        # Exactly the ɑː interval [0.25, 0.40]; neighbours only touch the edges.
+        proj.export_figure(bundle, out, time_range=(0.25, 0.40), pad_seconds=0.0)
+        svg = out.read_text()
+        assert ">ɑː</text>" in svg  # fully inside the window
+        assert ">ɹ</text>" not in svg  # ends at the window start → dropped
+        assert ">t</text>" not in svg  # starts at the window end → dropped
+        assert ">p</text>" not in svg  # well before the window
+        assert ">burst</text>" not in svg  # point at 0.1 s, outside the window
+
+
+def test_export_figure_padding_widens_the_window() -> None:
+    """Padding pulls neighbouring annotations back in: with a 50 ms margin the
+    `ɹ` and `t` intervals adjacent to `ɑː` reappear."""
+    with tempfile.TemporaryDirectory() as td:
+        proj, bundle = _project_with_annotated_bundle(Path(td))
+        out = Path(td) / "padded.svg"
+        proj.export_figure(bundle, out, time_range=(0.25, 0.40), pad_seconds=0.05)
+        svg = out.read_text()
+        assert ">ɑː</text>" in svg
+        assert ">ɹ</text>" in svg  # now [0.20, 0.25] of it is in-window
+        assert ">t</text>" in svg  # now [0.40, 0.45] of it is in-window
+
+
+def test_export_figure_padding_args_are_mutually_exclusive() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        proj, bundle = _project_with_annotated_bundle(Path(td))
+        out = Path(td) / "fig.svg"
+        with pytest.raises(ValueError, match="at most one of"):
+            proj.export_figure(
+                bundle, out, time_range=(0.1, 0.4), pad_percent=0.1, pad_seconds=0.05
+            )

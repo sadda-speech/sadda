@@ -1397,6 +1397,58 @@ pub struct FigureExportOptions {
     pub f0_min_hz: Option<f32>,
     /// Pitch ceiling in Hz for the f0 tracker; `None` uses the config default.
     pub f0_max_hz: Option<f32>,
+    /// Absolute time window `(start, end)` in seconds to render, already
+    /// padded/resolved by the caller (the GUI folds in the selection + its
+    /// padding; Python takes it directly). `None` renders the whole bundle.
+    /// The x-axis is drawn in absolute file time, and the audio/tiers/heatmaps
+    /// are all cropped to this window. Resolved by the Project-level exporter
+    /// (`figure_spec_for_bundle`), not by `build_spec`.
+    pub time_range: Option<(f64, f64)>,
+}
+
+/// Padding to add on each side of a selection when it defines a figure's time
+/// window. The proportional default scales with how much was selected; an
+/// absolute override is available for a fixed margin. Resolved caller-side into
+/// [`FigureExportOptions::time_range`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FigurePadding {
+    /// Fraction of the selection's width, applied to each side (e.g. `0.05` =
+    /// 5%). Floored to [`FigurePadding::MIN_FLOOR_SECONDS`] so a very short
+    /// selection still gets a visible margin.
+    Percent(f64),
+    /// Absolute seconds per side (no floor — the caller asked for exactly this).
+    Seconds(f64),
+}
+
+impl Default for FigurePadding {
+    fn default() -> Self {
+        Self::Percent(0.05)
+    }
+}
+
+impl FigurePadding {
+    /// Minimum proportional padding (seconds per side), so a near-zero-width
+    /// selection still opens up enough to read.
+    pub const MIN_FLOOR_SECONDS: f64 = 0.02;
+
+    /// The padding to add on each side, in seconds, for a selection spanning
+    /// `[start, end]`.
+    pub fn per_side_seconds(&self, start: f64, end: f64) -> f64 {
+        match *self {
+            Self::Percent(frac) => {
+                let width = (end - start).max(0.0);
+                (width * frac.max(0.0)).max(Self::MIN_FLOOR_SECONDS)
+            }
+            Self::Seconds(s) => s.max(0.0),
+        }
+    }
+
+    /// Expands `[start, end]` by the padding on each side. Does **not** clamp to
+    /// the bundle bounds — the exporter does that once it knows the duration.
+    pub fn apply(&self, start: f64, end: f64) -> (f64, f64) {
+        let pad = self.per_side_seconds(start, end);
+        (start - pad, end + pad)
+    }
 }
 
 impl FigureExportOptions {
@@ -1437,6 +1489,7 @@ impl Default for FigureExportOptions {
             heatmap_colormap: None,
             f0_min_hz: None,
             f0_max_hz: None,
+            time_range: None,
         }
     }
 }
@@ -1517,6 +1570,60 @@ pub fn build_spec(
         tiers,
         style,
     }
+}
+
+/// Shifts every time-carrying element of a spec by `dt` seconds. Used by the
+/// windowed exporter: [`build_spec`] assembles a slice as a 0-based clip, and
+/// this translates its measure contours into absolute file time so they line up
+/// with the (absolute-time) tiers and axis. Raster lanes (waveform /
+/// spectrogram / heatmaps) fill the panel by column and carry no times, so they
+/// need no shift; `time_range` is set by the caller.
+pub fn shift_spec_time(spec: &mut FigureSpec, dt: f64) {
+    for lane in &mut spec.measures {
+        for series in &mut lane.series {
+            for segment in &mut series.segments {
+                for point in segment.iter_mut() {
+                    point.0 += dt;
+                }
+            }
+        }
+    }
+}
+
+/// Crops drawable tiers to an absolute `[start, end]` window (seconds): interval
+/// boundaries are clamped to the window and intervals fully outside it are
+/// dropped; points outside are dropped. Tier rows are kept even when they end up
+/// empty, so the figure's tier layout still reflects what the user selected.
+pub fn crop_tiers(tiers: Vec<FigureTier>, start: f64, end: f64) -> Vec<FigureTier> {
+    tiers
+        .into_iter()
+        .map(|tier| {
+            let content = match tier.content {
+                FigureTierContent::Intervals(ivs) => FigureTierContent::Intervals(
+                    ivs.into_iter()
+                        .filter_map(|iv| {
+                            let s = iv.start.max(start);
+                            let e = iv.end.min(end);
+                            (e > s).then_some(FigureInterval {
+                                start: s,
+                                end: e,
+                                label: iv.label,
+                            })
+                        })
+                        .collect(),
+                ),
+                FigureTierContent::Points(ps) => FigureTierContent::Points(
+                    ps.into_iter()
+                        .filter(|p| p.time >= start && p.time <= end)
+                        .collect(),
+                ),
+            };
+            FigureTier {
+                name: tier.name,
+                content,
+            }
+        })
+        .collect()
 }
 
 /// Computes the requested heatmap lanes (MFCC …) from audio. Each matrix is
@@ -2212,6 +2319,121 @@ mod tests {
         };
         let spec = build_spec(&[0.1_f32; 16_000], 16_000, vec![], &opts);
         assert_eq!(spec.style.font_size, 20.0);
+    }
+
+    // ----- time-window: padding, tier crop, time shift -----
+
+    #[test]
+    fn padding_percent_scales_with_width_and_has_a_floor() {
+        // 5% of a 2 s selection = 0.1 s per side, well above the floor.
+        let pad = FigurePadding::Percent(0.05);
+        assert!((pad.per_side_seconds(1.0, 3.0) - 0.1).abs() < 1e-9);
+        let (s, e) = pad.apply(1.0, 3.0);
+        assert!((s - 0.9).abs() < 1e-9 && (e - 3.1).abs() < 1e-9);
+        // A near-zero selection floors to MIN_FLOOR_SECONDS rather than vanishing.
+        assert!((pad.per_side_seconds(1.0, 1.0) - FigurePadding::MIN_FLOOR_SECONDS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn padding_seconds_is_absolute_and_unfloored() {
+        let pad = FigurePadding::Seconds(0.005);
+        // Absolute padding is taken as-is (no floor) — the caller asked for it.
+        assert!((pad.per_side_seconds(1.0, 1.0) - 0.005).abs() < 1e-9);
+        assert_eq!(FigurePadding::default(), FigurePadding::Percent(0.05));
+    }
+
+    #[test]
+    fn crop_tiers_clamps_intervals_and_drops_outside() {
+        let tiers = vec![FigureTier {
+            name: "phones".into(),
+            content: FigureTierContent::Intervals(vec![
+                FigureInterval {
+                    start: 0.0,
+                    end: 0.5,
+                    label: "before".into(),
+                }, // fully outside
+                FigureInterval {
+                    start: 0.8,
+                    end: 1.4,
+                    label: "spanning".into(),
+                }, // clamped left
+                FigureInterval {
+                    start: 1.5,
+                    end: 1.7,
+                    label: "inside".into(),
+                },
+                FigureInterval {
+                    start: 1.9,
+                    end: 3.0,
+                    label: "clamp-right".into(),
+                }, // clamped right
+            ]),
+        }];
+        let cropped = crop_tiers(tiers, 1.0, 2.0);
+        let FigureTierContent::Intervals(ivs) = &cropped[0].content else {
+            panic!("expected intervals");
+        };
+        // "before" dropped; the other three kept, boundaries clamped to [1,2].
+        assert_eq!(ivs.len(), 3);
+        assert!((ivs[0].start - 1.0).abs() < 1e-9 && ivs[0].label == "spanning");
+        assert!((ivs[2].end - 2.0).abs() < 1e-9 && ivs[2].label == "clamp-right");
+    }
+
+    #[test]
+    fn crop_tiers_filters_points_and_keeps_empty_rows() {
+        let tiers = vec![FigureTier {
+            name: "events".into(),
+            content: FigureTierContent::Points(vec![
+                FigurePoint {
+                    time: 0.5,
+                    label: "a".into(),
+                },
+                FigurePoint {
+                    time: 1.5,
+                    label: "b".into(),
+                },
+                FigurePoint {
+                    time: 2.5,
+                    label: "c".into(),
+                },
+            ]),
+        }];
+        let cropped = crop_tiers(tiers, 1.0, 2.0);
+        // The tier row survives (layout stability) even if it kept only one point.
+        assert_eq!(cropped.len(), 1);
+        let FigureTierContent::Points(ps) = &cropped[0].content else {
+            panic!("expected points");
+        };
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].label, "b");
+    }
+
+    #[test]
+    fn shift_spec_time_translates_measure_contours() {
+        let mut spec = FigureSpec {
+            title: None,
+            time_range: (0.0, 1.0),
+            waveform: None,
+            spectrogram: None,
+            measures: vec![MeasureLane {
+                name: "f0".into(),
+                unit: "Hz".into(),
+                y_range: (100.0, 200.0),
+                series: vec![MeasureSeries {
+                    segments: vec![vec![(0.0, 150.0), (0.5, 160.0)]],
+                    dots: false,
+                    color: None,
+                }],
+            }],
+            heatmaps: vec![],
+            tiers: vec![],
+            style: FigureStyle::default(),
+        };
+        shift_spec_time(&mut spec, 3.0);
+        let seg = &spec.measures[0].series[0].segments[0];
+        assert!((seg[0].0 - 3.0).abs() < 1e-9 && (seg[1].0 - 3.5).abs() < 1e-9);
+        // Values are untouched.
+        assert!((seg[0].1 - 150.0).abs() < 1e-9);
     }
 
     #[test]

@@ -148,6 +148,52 @@ pub struct PersistedState {
     /// Horizontal alignment of interval labels within their box. Default left.
     #[serde(default)]
     pub interval_label_align: LabelAlign,
+    /// Padding added on each side of a **selection** when it defines the
+    /// exported publication figure's time window. Default 5% of the selection.
+    #[serde(default)]
+    pub figure_padding: FigurePaddingSetting,
+}
+
+/// Unit for [`FigurePaddingSetting`]: a fraction of the selection width, or an
+/// absolute margin.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FigurePadUnit {
+    /// `value` is a percentage of the selection width (e.g. `5.0` = 5%).
+    Percent,
+    /// `value` is an absolute margin in milliseconds.
+    Millis,
+}
+
+/// GUI setting for figure-export selection padding — a `value` plus its
+/// [`FigurePadUnit`]. Converted to the engine's `FigurePadding` at export time.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FigurePaddingSetting {
+    pub unit: FigurePadUnit,
+    pub value: f64,
+}
+
+impl Default for FigurePaddingSetting {
+    fn default() -> Self {
+        // 5% of the selection width, matching the engine/Python default.
+        Self {
+            unit: FigurePadUnit::Percent,
+            value: 5.0,
+        }
+    }
+}
+
+impl FigurePaddingSetting {
+    /// The engine-side padding this setting represents.
+    pub fn to_engine(self) -> sadda_engine::io::figure::FigurePadding {
+        match self.unit {
+            FigurePadUnit::Percent => {
+                sadda_engine::io::figure::FigurePadding::Percent(self.value / 100.0)
+            }
+            FigurePadUnit::Millis => {
+                sadda_engine::io::figure::FigurePadding::Seconds(self.value / 1000.0)
+            }
+        }
+    }
 }
 
 fn default_pitch_preset_id() -> String {
@@ -189,6 +235,7 @@ impl Default for PersistedState {
             panes: SignalPaneVisibility::default(),
             hidden_tier_ids: std::collections::HashSet::new(),
             interval_label_align: LabelAlign::default(),
+            figure_padding: FigurePaddingSetting::default(),
         }
     }
 }
