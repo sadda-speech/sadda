@@ -457,6 +457,13 @@ struct SaddaApp {
     /// Shared timeline state — cursor, view window, duration —
     /// plumbed into every C5+ pane. Reset on bundle change.
     timeline: TimelineState,
+    /// Long-lived system-clipboard handle for the figure→clipboard action.
+    /// Held on the app (not created per copy) because on X11/Wayland — including
+    /// WSLg — clipboard ownership belongs to the setting client: a throwaway
+    /// handle drops its ownership immediately, so a later paste finds nothing.
+    /// Lazily created on first copy (`None` until then) so a headless/no-display
+    /// run never touches the clipboard. Not persisted.
+    clipboard: Option<arboard::Clipboard>,
     /// Held-key state driving the smooth `k`/`l` cursor/selection glide. Lives
     /// here so it persists between frames; advanced once per frame in `ui`.
     glide: GlideState,
@@ -2275,6 +2282,7 @@ impl SaddaApp {
             formant_editor: None,
             preset_save_dialog: None,
             timeline: TimelineState::default(),
+            clipboard: None,
             glide: GlideState::default(),
             playback: None,
             playback_origin: None,
@@ -2698,6 +2706,217 @@ impl SaddaApp {
                 self.set_info(format!("Wrote JSON to {}", path.display()));
             }
             Err(e) => self.set_error(format!("JSON export failed: {e}")),
+        }
+    }
+
+    /// The absolute time window `(start, end)` a figure export should cover: the
+    /// current timeline **selection** padded per
+    /// [`crate::state::PersistedState::figure_padding`] when one exists,
+    /// otherwise the on-screen **view window**. The engine clamps this to the
+    /// bundle bounds, so no clamping is needed here.
+    fn figure_time_range(&self) -> Option<(f64, f64)> {
+        match self.timeline.selection {
+            Some((a, b)) if b > a => Some(self.persisted.figure_padding.to_engine().apply(a, b)),
+            _ => Some((self.timeline.view_start, self.timeline.view_end)),
+        }
+    }
+
+    /// Exports a publication figure (G1) of the active bundle to `path` in
+    /// `format` (`"svg"` or `"pdf"`). The figure mirrors **what's on screen**:
+    /// which signal lanes to draw come from
+    /// [`crate::state::PersistedState::visible_lanes`], the spectrogram
+    /// parameters + colormap from the current `spectrogram` config, and the
+    /// tiers from those not hidden in the tier strip.
+    fn export_figure_for_active_bundle(&mut self, path: PathBuf, format: &str) {
+        let Some(bundle_id) = self.selected_bundle_id else {
+            return;
+        };
+        let lanes = self.persisted.visible_lanes();
+        let sc = self.persisted.spectrogram;
+        let hidden = self.persisted.hidden_tier_ids.clone();
+        let opts = sadda_engine::io::figure::FigureExportOptions {
+            title: None,
+            include_waveform: lanes.waveform,
+            include_spectrogram: lanes.spectrogram,
+            include_f0: lanes.f0,
+            include_formants: lanes.formants,
+            include_intensity: lanes.intensity,
+            include_mfcc: lanes.mfcc,
+            // The embedding heatmap mirrors the on-screen embedding lane (which
+            // is visible exactly when a tier is selected for it).
+            embedding_tier_id: self.persisted.embedding.selected_tier_id,
+            width: sadda_engine::io::figure::FigureStyle::default().width,
+            font_size: None,
+            // Style overrides are GUI defaults for now (no style controls yet).
+            waveform_height: None,
+            spectrogram_height: None,
+            measure_height: None,
+            heatmap_height: None,
+            tier_height: None,
+            background: None,
+            stroke: None,
+            waveform_fill: None,
+            window_ms: sc.window_ms,
+            hop_ms: sc.hop_ms,
+            dynamic_range_db: sc.dynamic_range_db,
+            colormap: sc.colormap,
+            heatmap_colormap: None,
+            f0_min_hz: None,
+            f0_max_hz: None,
+            // The figure covers the current selection (padded) if one exists,
+            // else the on-screen view window.
+            time_range: self.figure_time_range(),
+        };
+        let AppState::ProjectLoaded { project, .. } = &self.app_state else {
+            return;
+        };
+        // The tier strip's visible tiers, in order (empty when the strip is hidden).
+        let tier_ids: Option<Vec<i64>> = if lanes.tier_strip {
+            Some(
+                project
+                    .tiers(Some(bundle_id))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| !hidden.contains(&t.id))
+                    .map(|t| t.id)
+                    .collect(),
+            )
+        } else {
+            Some(Vec::new())
+        };
+        let result = project.export_figure(bundle_id, &path, format, tier_ids.as_deref(), &opts);
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.set_info(format!("Wrote figure to {}", path.display()));
+            }
+            Err(e) => self.set_error(format!("Figure export failed: {e}")),
+        }
+    }
+
+    /// Renders the active bundle's figure (the on-screen lanes, per
+    /// [`Self::export_figure_for_active_bundle`]) to a raster and puts it on the
+    /// system clipboard as an image — for quick sharing (paste into a chat, doc,
+    /// or slide) without a save-file round-trip. Clipboard images must be
+    /// raster, not SVG, so this rasterises the same figure the exporter builds.
+    fn copy_figure_to_clipboard(&mut self) {
+        let Some(bundle_id) = self.selected_bundle_id else {
+            return;
+        };
+        let lanes = self.persisted.visible_lanes();
+        let sc = self.persisted.spectrogram;
+        let hidden = self.persisted.hidden_tier_ids.clone();
+        let opts = sadda_engine::io::figure::FigureExportOptions {
+            title: None,
+            include_waveform: lanes.waveform,
+            include_spectrogram: lanes.spectrogram,
+            include_f0: lanes.f0,
+            include_formants: lanes.formants,
+            include_intensity: lanes.intensity,
+            include_mfcc: lanes.mfcc,
+            // The embedding heatmap mirrors the on-screen embedding lane (which
+            // is visible exactly when a tier is selected for it).
+            embedding_tier_id: self.persisted.embedding.selected_tier_id,
+            width: sadda_engine::io::figure::FigureStyle::default().width,
+            font_size: None,
+            // Style overrides are GUI defaults for now (no style controls yet).
+            waveform_height: None,
+            spectrogram_height: None,
+            measure_height: None,
+            heatmap_height: None,
+            tier_height: None,
+            background: None,
+            stroke: None,
+            waveform_fill: None,
+            window_ms: sc.window_ms,
+            hop_ms: sc.hop_ms,
+            dynamic_range_db: sc.dynamic_range_db,
+            colormap: sc.colormap,
+            heatmap_colormap: None,
+            f0_min_hz: None,
+            f0_max_hz: None,
+            // The figure covers the current selection (padded) if one exists,
+            // else the on-screen view window.
+            time_range: self.figure_time_range(),
+        };
+        let AppState::ProjectLoaded { project, root, .. } = &self.app_state else {
+            return;
+        };
+        let tier_ids: Option<Vec<i64>> = if lanes.tier_strip {
+            Some(
+                project
+                    .tiers(Some(bundle_id))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| !hidden.contains(&t.id))
+                    .map(|t| t.id)
+                    .collect(),
+            )
+        } else {
+            Some(Vec::new())
+        };
+        // Gather the file-fallback target before rendering, so `project`'s last
+        // use is the render call and the borrow releases before we touch
+        // `self.clipboard` / `self.set_*` below.
+        let fallback_dir = root.join("exports");
+        let bundle_name = project
+            .bundles()
+            .ok()
+            .and_then(|bs| bs.into_iter().find(|b| b.id == bundle_id))
+            .map(|b| b.name)
+            .unwrap_or_else(|| "figure".to_string());
+        let rendered = project.render_figure_rgba(bundle_id, tier_ids.as_deref(), &opts);
+        let (w, h, rgba) = match rendered {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_error(format!("Copy figure failed: {e}"));
+                return;
+            }
+        };
+
+        // Hand the bitmap to the OS clipboard via the long-lived handle (created
+        // once, so X11/WSLg selection ownership persists past this call).
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let clip_result = match self.clipboard.as_mut() {
+            Some(cb) => cb
+                .set_image(arboard::ImageData {
+                    width: w as usize,
+                    height: h as usize,
+                    bytes: rgba.as_slice().into(),
+                })
+                .map_err(|e| e.to_string()),
+            None => Err("system clipboard unavailable".to_string()),
+        };
+        match clip_result {
+            Ok(()) => {
+                self.error = None;
+                self.set_info("Copied figure to clipboard".to_string());
+            }
+            Err(clip_err) => {
+                // Fallback: write the PNG to `exports/` so the action never
+                // silently no-ops — notably under WSLg, whose Linux→Windows
+                // clipboard bridge may not carry image formats even when the
+                // owner persists.
+                let png =
+                    sadda_engine::io::figure::rgba_to_png_bytes(&rgba, w as usize, h as usize);
+                let _ = std::fs::create_dir_all(&fallback_dir);
+                let path = fallback_dir.join(format!("{bundle_name}.png"));
+                match std::fs::write(&path, png) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.set_info(format!(
+                            "Clipboard image unavailable ({clip_err}); saved figure to {}",
+                            path.display()
+                        ));
+                    }
+                    Err(e) => self.set_error(format!(
+                        "Copy figure failed: clipboard error ({clip_err}); \
+                         file fallback also failed: {e}"
+                    )),
+                }
+            }
         }
     }
 
@@ -10463,6 +10682,104 @@ impl SaddaApp {
                         if let Some(path) = self.suggest_export_path("json") {
                             self.export_json_for_active_bundle(path);
                         }
+                    }
+                    ui.separator();
+                    // Figure time window: the selection (padded) drives it when
+                    // one exists, else the on-screen view. Padding is editable
+                    // here (5% of the selection by default; % or ms).
+                    {
+                        let has_sel = matches!(self.timeline.selection, Some((a, b)) if b > a);
+                        ui.label(
+                            egui::RichText::new(if has_sel {
+                                "Figure region: selection (padded)"
+                            } else {
+                                "Figure region: current view"
+                            })
+                            .weak()
+                            .small(),
+                        );
+                        if has_sel {
+                            ui.horizontal(|ui| {
+                                ui.label("Padding:");
+                                let pad = &mut self.persisted.figure_padding;
+                                let (max, suffix) = match pad.unit {
+                                    crate::state::FigurePadUnit::Percent => (100.0, " %"),
+                                    crate::state::FigurePadUnit::Millis => (5000.0, " ms"),
+                                };
+                                ui.add(
+                                    egui::DragValue::new(&mut pad.value)
+                                        .range(0.0..=max)
+                                        .suffix(suffix),
+                                );
+                                egui::ComboBox::from_id_salt("figure-pad-unit")
+                                    .selected_text(match pad.unit {
+                                        crate::state::FigurePadUnit::Percent => "% of selection",
+                                        crate::state::FigurePadUnit::Millis => "ms",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut pad.unit,
+                                            crate::state::FigurePadUnit::Percent,
+                                            "% of selection",
+                                        );
+                                        ui.selectable_value(
+                                            &mut pad.unit,
+                                            crate::state::FigurePadUnit::Millis,
+                                            "ms",
+                                        );
+                                    });
+                            });
+                        }
+                    }
+                    if ui
+                        .button("Publication figure (SVG)…")
+                        .on_hover_text(
+                            "Export a waveform / spectrogram / tier figure of what's on \
+                             screen as a self-contained SVG",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(path) = self.suggest_export_path("svg") {
+                            self.export_figure_for_active_bundle(path, "svg");
+                        }
+                    }
+                    if ui
+                        .button("Publication figure (PDF)…")
+                        .on_hover_text(
+                            "Export the same figure as a self-contained PDF (vector, \
+                             journal-ready)",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(path) = self.suggest_export_path("pdf") {
+                            self.export_figure_for_active_bundle(path, "pdf");
+                        }
+                    }
+                    if ui
+                        .button("Publication figure (TikZ)…")
+                        .on_hover_text(
+                            "Export a standalone TikZ/LaTeX document (+ a spectrogram \
+                             PNG sidecar) — compile with XeLaTeX/LuaLaTeX",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(path) = self.suggest_export_path("tex") {
+                            self.export_figure_for_active_bundle(path, "tikz");
+                        }
+                    }
+                    if ui
+                        .button("Copy figure to clipboard")
+                        .on_hover_text(
+                            "Render the on-screen figure to an image and copy it — paste \
+                             into a chat, doc, or slide",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.copy_figure_to_clipboard();
                     }
                 });
                 if !export_enabled {
