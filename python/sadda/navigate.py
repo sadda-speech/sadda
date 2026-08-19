@@ -141,6 +141,8 @@ class _Bound:
         return _parse_extra(getattr(self._row, "extra", None))
 
 
+# [docs:sadda.SpeakerView]  — re-exported from `sadda/__init__.py`, so the
+# source-link scanner can't derive it from the PyO3 bindings.
 @provisional
 class SpeakerView(_Bound):
     """A :class:`sadda.Speaker` that can reach its own recordings."""
@@ -155,6 +157,8 @@ class SpeakerView(_Bound):
         return f"SpeakerView(id={self._row.id}, name={self._row.name!r})"
 
 
+# [docs:sadda.BundleView]  — re-exported from `sadda/__init__.py`, so the
+# source-link scanner can't derive it from the PyO3 bindings.
 @provisional
 class BundleView(_Bound):
     """A :class:`sadda.Bundle` that knows its project: where its audio lives,
@@ -240,6 +244,8 @@ class BundleView(_Bound):
         )
 
 
+# [docs:sadda.TierView]  — re-exported from `sadda/__init__.py`, so the
+# source-link scanner can't derive it from the PyO3 bindings.
 @provisional
 class TierView(_Bound):
     """A :class:`sadda.Tier` that iterates its own annotations.
@@ -307,6 +313,8 @@ class TierView(_Bound):
         )
 
 
+# [docs:sadda.AnnotationView]  — re-exported from `sadda/__init__.py`, so the
+# source-link scanner can't derive it from the PyO3 bindings.
 @provisional
 class AnnotationView(_Bound):
     """One annotation that knows its tier, its bundle, and its audio.
@@ -391,6 +399,8 @@ class AnnotationView(_Bound):
         return f"AnnotationView(id={self._row.id}, label={self._row.label!r}, {where})"
 
 
+# [docs:sadda.Segment]  — re-exported from `sadda/__init__.py`, so the
+# source-link scanner can't derive it from the PyO3 bindings.
 @provisional
 class Segment(_Bound):
     """One row of :meth:`Project.iter_annotations` — an annotation joined to

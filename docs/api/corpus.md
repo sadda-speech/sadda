@@ -122,11 +122,6 @@ yields — provided the segments are consumed rather than accumulated. A whole
 file is decoded even for a short excerpt; the windowed reader that would fix
 that is still deferred.
 
-::: sadda.navigate
-    options:
-      show_root_heading: false
-      members: []
-
 ::: sadda.BundleView
 
 ::: sadda.TierView
