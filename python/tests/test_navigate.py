@@ -292,6 +292,41 @@ def test_iter_annotations_decodes_each_bundle_once() -> None:
         assert calls == [1, 2], f"expected one decode per bundle, got {calls}"
 
 
+def test_iter_annotations_lists_bundles_and_speakers_once_per_walk() -> None:
+    """The joined row is one query; resolving `.bundle` / `.speaker` off it
+    must not turn that back into a per-segment listing.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        proj = _stress_project(Path(td))
+
+        original_bundles = sadda.Project.bundles
+        original_speakers = sadda.Project.speakers
+        counts = {"bundles": 0, "speakers": 0}
+
+        def counting_bundles(self):  # type: ignore[no-untyped-def]
+            counts["bundles"] += 1
+            return original_bundles(self)
+
+        def counting_speakers(self):  # type: ignore[no-untyped-def]
+            counts["speakers"] += 1
+            return original_speakers(self)
+
+        sadda.Project.bundles = counting_bundles
+        sadda.Project.speakers = counting_speakers
+        try:
+            resolved = [
+                (s.bundle.name, s.speaker.name if s.speaker else None)
+                for s in proj.iter_annotations(tier="stress")
+            ]
+        finally:
+            sadda.Project.bundles = original_bundles
+            sadda.Project.speakers = original_speakers
+
+        assert len(resolved) == 4
+        assert counts["bundles"] == 1, counts
+        assert counts["speakers"] == 1, counts
+
+
 # --------------------------------------------------------------------------
 # The frame
 # --------------------------------------------------------------------------

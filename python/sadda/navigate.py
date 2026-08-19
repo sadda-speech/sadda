@@ -100,6 +100,41 @@ class _AudioCache:
         return self._audio
 
 
+class _Walk:
+    """State shared by everything one traversal yields.
+
+    Holds the single-slot audio cache plus lazily-built id→row lookups, so a
+    walk over N segments costs one `bundles()` / `speakers()` listing rather
+    than one per segment. Its lifetime is the traversal: two calls to
+    `iter_annotations` don't share a cache, which is the honest scope — a
+    longer-lived one would quietly pin a corpus's worth of audio.
+    """
+
+    __slots__ = ("project", "audio", "_bundles", "_speakers")
+
+    def __init__(self, project: Any) -> None:
+        self.project = project
+        self.audio = _AudioCache(project)
+        self._bundles: dict[int, Any] | None = None
+        self._speakers: dict[int, Any] | None = None
+
+    def bundle_view(self, bundle_id: int) -> BundleView:
+        if self._bundles is None:
+            self._bundles = {b.id: b for b in self.project.bundles()}
+        row = self._bundles.get(bundle_id)
+        if row is None:
+            raise KeyError(f"no bundle {bundle_id} in this project")
+        return BundleView(self.project, row, self.audio)
+
+    def speaker_view(self, speaker_id: int) -> SpeakerView:
+        if self._speakers is None:
+            self._speakers = {s.id: s for s in self.project.speakers()}
+        row = self._speakers.get(speaker_id)
+        if row is None:
+            raise KeyError(f"no speaker {speaker_id} in this project")
+        return SpeakerView(self.project, row)
+
+
 class _Bound:
     """A frozen corpus row plus the project it came from.
 
@@ -374,7 +409,9 @@ class AnnotationView(_Bound):
         parent_tier_id = self._tier.row.parent_id
         if parent_id is None or parent_tier_id is None:
             return None
-        parent_tier = TierView(self._project, self._project.get_tier(parent_tier_id))
+        parent_tier = TierView(
+            self._project, self._project.get_tier(parent_tier_id), self._tier._bundle
+        )
         for candidate in parent_tier:
             if candidate.row.id == parent_id:
                 return candidate
@@ -411,11 +448,11 @@ class Segment(_Bound):
     class adds the audio and the resolved objects on top.
     """
 
-    __slots__ = ("_cache", "_bundle")
+    __slots__ = ("_walk", "_bundle")
 
-    def __init__(self, project: Any, row: Any, cache: _AudioCache) -> None:
+    def __init__(self, project: Any, row: Any, walk: _Walk) -> None:
         super().__init__(project, row)
-        self._cache = cache
+        self._walk = walk
         self._bundle: BundleView | None = None
 
     @property
@@ -449,12 +486,7 @@ class Segment(_Bound):
     def bundle(self) -> BundleView:
         """The bundle this segment came from, sharing the walk's audio cache."""
         if self._bundle is None:
-            for bundle in self._project.bundles():
-                if bundle.id == self._row.bundle_id:
-                    self._bundle = BundleView(self._project, bundle, self._cache)
-                    break
-            else:
-                raise KeyError(f"segment references missing bundle {self._row.bundle_id}")
+            self._bundle = self._walk.bundle_view(self._row.bundle_id)
         return self._bundle
 
     @property
@@ -462,7 +494,7 @@ class Segment(_Bound):
         """The speaker behind this segment, or ``None``."""
         if self._row.speaker_id is None:
             return None
-        return SpeakerView(self._project, self._project.get_speaker(self._row.speaker_id))
+        return self._walk.speaker_view(self._row.speaker_id)
 
     @property
     def samples(self) -> Any:
@@ -509,13 +541,13 @@ def _iter_bundles(
     decoded file at a time.
     """
     speaker_id = _resolve_speaker_id(self, speaker)
-    cache = _AudioCache(self)
+    walk = _Walk(self)
     for bundle in self.bundles():
         if speaker_id is not None and bundle.speaker_id != speaker_id:
             continue
         if session is not None and bundle.session_id != session:
             continue
-        yield BundleView(self, bundle, cache)
+        yield BundleView(self, bundle, walk.audio)
 
 
 # [docs:sadda.Project.bundle]
@@ -570,9 +602,9 @@ def _iter_annotations(
         bundle_id=bundle,
         speaker_id=_resolve_speaker_id(self, speaker),
     )
-    cache = _AudioCache(self)
+    walk = _Walk(self)
     for row in rows:
-        yield Segment(self, row, cache)
+        yield Segment(self, row, walk)
 
 
 # [docs:sadda.Project.annotations]
