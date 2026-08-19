@@ -522,6 +522,84 @@ pub struct Reference {
     pub extra: Option<String>,
 }
 
+/// Filter for [`Project::annotation_rows`] — the corpus-wide annotation
+/// query. Every field is optional; `Default` matches every sparse
+/// interval / point annotation in the project.
+///
+/// Reference and dense tiers are never matched: reference rows carry
+/// `(target_kind, target_id)` rather than a time window, and dense samples
+/// live in Parquet sidecars ([`Project::tier_rows`] / the B3 read APIs).
+/// This mirrors what the tidy-CSV, TextGrid, and EAF exporters already skip.
+#[derive(Debug, Clone, Default)]
+pub struct AnnotationQuery {
+    /// Restrict to tiers with this exact name (tier names are unique
+    /// *within* a bundle, so this is the natural cross-bundle selector).
+    pub tier_name: Option<String>,
+    /// Restrict to annotations whose `label` is one of these. An empty
+    /// vector matches nothing (an explicit "no labels wanted"); `None`
+    /// matches any label, including NULL.
+    pub labels: Option<Vec<String>>,
+    /// Restrict to one bundle.
+    pub bundle_id: Option<i64>,
+    /// Restrict to bundles recorded by one speaker.
+    pub speaker_id: Option<i64>,
+}
+
+/// One row of [`Project::annotation_rows`]: a sparse annotation already
+/// joined to everything a downstream consumer needs to act on it — the
+/// bundle it lives in (and that bundle's audio file), the speaker and
+/// session behind it, and its parent annotation's label.
+///
+/// The time columns follow the tidy-CSV convention: an interval row fills
+/// `start_seconds` / `end_seconds` and leaves `time_seconds` `None`; a point
+/// row does the reverse.
+#[derive(Debug, Clone)]
+pub struct AnnotationRow {
+    /// Annotation id (unique within its tier type's table).
+    pub annotation_id: i64,
+    /// Tier this annotation belongs to.
+    pub tier_id: i64,
+    /// Tier name.
+    pub tier_name: String,
+    /// Tier type — always [`TierType::Interval`] or [`TierType::Point`].
+    pub tier_type: TierType,
+    /// Bundle the tier hangs off.
+    pub bundle_id: i64,
+    /// Bundle name.
+    pub bundle_name: String,
+    /// Audio path *relative to the project root*. Join with
+    /// [`Project::root`] for an absolute path.
+    pub audio_relative_path: String,
+    /// The bundle audio's sample rate in Hz.
+    pub sample_rate: u32,
+    /// Interval start in seconds; `None` on a point row.
+    pub start_seconds: Option<f64>,
+    /// Interval end in seconds; `None` on a point row.
+    pub end_seconds: Option<f64>,
+    /// Point time in seconds; `None` on an interval row.
+    pub time_seconds: Option<f64>,
+    /// Label string.
+    pub label: Option<String>,
+    /// Parent annotation id in the parent tier, if the tier has one.
+    pub parent_annotation_id: Option<i64>,
+    /// The parent annotation's label, resolved through the *parent tier's*
+    /// type (so a word label comes back alongside each stressed syllable
+    /// without a second query).
+    pub parent_label: Option<String>,
+    /// Rubric status, or `None` for an untouched annotation.
+    pub status: Option<String>,
+    /// Free-text note.
+    pub note: Option<String>,
+    /// Freeform JSON payload (stored as text).
+    pub extra: Option<String>,
+    /// Speaker behind the bundle, if set.
+    pub speaker_id: Option<i64>,
+    /// That speaker's name, if set.
+    pub speaker_name: Option<String>,
+    /// Session the bundle belongs to, if set.
+    pub session_id: Option<i64>,
+}
+
 /// The project's annotation rubric (one per project): the scheme that
 /// frames manual annotation — free-text guidelines, the allowed status
 /// vocabulary, and per-tier-name controlled vocabularies. Stored as the
@@ -4866,8 +4944,147 @@ impl Project {
         Ok(rows)
     }
 
-    /// Returns the rows of a sparse tier as a Vec of [`AnnotationRow`] —
-    /// the raw shape the Python layer wraps in a `polars.DataFrame`.
+    /// The corpus-wide annotation query: every sparse interval / point
+    /// annotation matching `query`, joined in one SQL pass to its bundle
+    /// (name + audio path + sample rate), that bundle's speaker and session,
+    /// and its parent annotation's label.
+    ///
+    /// This exists so a consumer doesn't have to walk
+    /// `bundles() × tiers() × intervals()` by hand — that loop is an N+1
+    /// query against SQLite (one `SELECT` per tier per bundle) and it leaks
+    /// project-layout knowledge into every caller.
+    ///
+    /// Rows come back **bundle-major** — ordered by
+    /// `(bundle_id, tier_id, time, annotation_id)` — so a consumer walking
+    /// the result only ever needs one decoded audio file in memory at a time.
+    /// The Python `Project.iter_annotations` wrapper relies on this.
+    ///
+    /// Reference and dense tiers are not matched; see [`AnnotationQuery`].
+    pub fn annotation_rows(&self, query: &AnnotationQuery) -> Result<Vec<AnnotationRow>> {
+        // An explicit empty label list means "no labels wanted". Short-circuit:
+        // SQLite rejects the `IN ()` this would otherwise generate.
+        if query.labels.as_ref().is_some_and(|l| l.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(name) = &query.tier_name {
+            conds.push("t.name = ?".to_string());
+            args.push(name.clone().into());
+        }
+        if let Some(bundle_id) = query.bundle_id {
+            conds.push("b.id = ?".to_string());
+            args.push(bundle_id.into());
+        }
+        if let Some(speaker_id) = query.speaker_id {
+            conds.push("b.speaker_id = ?".to_string());
+            args.push(speaker_id.into());
+        }
+        if let Some(labels) = &query.labels {
+            let placeholders = vec!["?"; labels.len()].join(", ");
+            conds.push(format!("a.label IN ({placeholders})"));
+            for label in labels {
+                args.push(label.clone().into());
+            }
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+
+        // The parent annotation is resolved through the *parent tier's* type,
+        // not by probing both tables: annotation ids are only unique within
+        // their own table, so an unqualified join against both would happily
+        // return a same-id row from the wrong one.
+        let select = |table: &str, time_cols: &str, type_literal: &str| {
+            format!(
+                "SELECT a.id AS annotation_id, t.id AS tier_id, t.name AS tier_name, \
+                        '{type_literal}' AS tier_type, \
+                        b.id AS bundle_id, b.name AS bundle_name, \
+                        b.audio_relative_path AS audio_relative_path, \
+                        b.sample_rate AS sample_rate, {time_cols}, \
+                        a.label AS label, a.parent_annotation_id AS parent_annotation_id, \
+                        COALESCE(pi.label, pp.label) AS parent_label, \
+                        a.status AS status, a.note AS note, a.extra AS extra, \
+                        b.speaker_id AS speaker_id, sp.name AS speaker_name, \
+                        b.session_id AS session_id \
+                 FROM {table} a \
+                 JOIN tier t ON t.id = a.tier_id \
+                 JOIN bundle b ON b.id = t.bundle_id \
+                 LEFT JOIN speaker sp ON sp.id = b.speaker_id \
+                 LEFT JOIN tier pt ON pt.id = t.parent_id \
+                 LEFT JOIN annotation_interval pi \
+                        ON pt.type = 'interval' AND pi.id = a.parent_annotation_id \
+                 LEFT JOIN annotation_point pp \
+                        ON pt.type = 'point' AND pp.id = a.parent_annotation_id \
+                 {where_sql}"
+            )
+        };
+        // The UNION is wrapped in a subquery because SQLite only accepts a bare
+        // column name or ordinal in a *compound* SELECT's ORDER BY — the
+        // COALESCE that collapses interval and point times into one sort key
+        // is an expression, so it has to sort the combined result instead.
+        let sql = format!(
+            "SELECT * FROM ({} UNION ALL {}) \
+             ORDER BY bundle_id, tier_id, COALESCE(start_seconds, time_seconds), annotation_id",
+            select(
+                "annotation_interval",
+                "a.start_seconds AS start_seconds, a.end_seconds AS end_seconds, \
+                 NULL AS time_seconds",
+                "interval",
+            ),
+            select(
+                "annotation_point",
+                "NULL AS start_seconds, NULL AS end_seconds, \
+                 a.time_seconds AS time_seconds",
+                "point",
+            ),
+        );
+
+        // Both arms of the UNION carry the same filter, so the bound values
+        // are supplied twice, in order.
+        let all_args: Vec<rusqlite::types::Value> =
+            args.iter().chain(args.iter()).cloned().collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(all_args), |row| {
+                // The SQL only ever emits these two literals for `tier_type`.
+                let tier_type = if row.get::<_, String>(3)? == "point" {
+                    TierType::Point
+                } else {
+                    TierType::Interval
+                };
+                Ok(AnnotationRow {
+                    annotation_id: row.get(0)?,
+                    tier_id: row.get(1)?,
+                    tier_name: row.get(2)?,
+                    tier_type,
+                    bundle_id: row.get(4)?,
+                    bundle_name: row.get(5)?,
+                    audio_relative_path: row.get(6)?,
+                    sample_rate: row.get(7)?,
+                    start_seconds: row.get(8)?,
+                    end_seconds: row.get(9)?,
+                    time_seconds: row.get(10)?,
+                    label: row.get(11)?,
+                    parent_annotation_id: row.get(12)?,
+                    parent_label: row.get(13)?,
+                    status: row.get(14)?,
+                    note: row.get(15)?,
+                    extra: row.get(16)?,
+                    speaker_id: row.get(17)?,
+                    speaker_name: row.get(18)?,
+                    session_id: row.get(19)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Returns the rows of a sparse tier as [`TierRows`] — the raw shape
+    /// the Python layer wraps in a `polars.DataFrame`.
     pub fn tier_rows(&self, tier_id: i64) -> Result<TierRows> {
         let tier = self.get_tier(tier_id)?;
         match tier.r#type {
@@ -7162,6 +7379,269 @@ mod tests {
             writer.write_sample(s).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    /// Builds a two-bundle project with a word→syllable hierarchy carrying
+    /// stress labels, plus a point tier, for the `annotation_rows` tests.
+    fn stress_project(root: &Path) -> Project {
+        let _ = std::fs::remove_dir_all(root);
+        let project = Project::create(root, "stress").unwrap();
+        let alice = project.add_speaker(&SpeakerSpec::new("Alice")).unwrap();
+
+        for (bundle_name, wav_name, speaker) in
+            [("b1", "s1.wav", Some(alice)), ("b2", "s2.wav", None)]
+        {
+            let wav = root.join(wav_name);
+            write_short_wav(&wav, 16_000);
+            let bundle = project
+                .add_bundle_with(
+                    &BundleSpec {
+                        name: bundle_name.to_string(),
+                        speaker_id: speaker,
+                        ..Default::default()
+                    },
+                    &wav,
+                )
+                .unwrap();
+
+            let words = project
+                .add_tier(&TierSpec::new(bundle, "word", TierType::Interval))
+                .unwrap();
+            let word = project
+                .add_interval(&IntervalSpec {
+                    tier_id: words,
+                    start_seconds: 0.0,
+                    end_seconds: 0.2,
+                    label: Some("above".to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let stress = project
+                .add_tier(&TierSpec {
+                    bundle_id: bundle,
+                    name: "stress".to_string(),
+                    r#type: Some(TierType::Interval),
+                    parent_id: Some(words),
+                    cardinality: Some("one_to_many".to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+            for (s, e, lab) in [(0.00, 0.09, "S0"), (0.09, 0.20, "S1")] {
+                project
+                    .add_interval(&IntervalSpec {
+                        tier_id: stress,
+                        start_seconds: s,
+                        end_seconds: e,
+                        label: Some(lab.to_string()),
+                        parent_annotation_id: Some(word),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+
+            let pulses = project
+                .add_tier(&TierSpec::new(bundle, "pulses", TierType::Point))
+                .unwrap();
+            project
+                .add_point(&PointSpec {
+                    tier_id: pulses,
+                    time_seconds: 0.05,
+                    label: Some("p".to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        project
+    }
+
+    #[test]
+    fn annotation_rows_joins_bundle_speaker_and_parent_label() {
+        let root = unique_dir("annotation_rows_join");
+        let project = stress_project(&root);
+
+        let rows = project
+            .annotation_rows(&AnnotationQuery {
+                tier_name: Some("stress".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(rows.len(), 4); // 2 stress annotations × 2 bundles
+        let first = &rows[0];
+        assert_eq!(first.label.as_deref(), Some("S0"));
+        assert_eq!(first.tier_name, "stress");
+        assert_eq!(first.tier_type, TierType::Interval);
+        assert_eq!(first.bundle_name, "b1");
+        assert_eq!(first.sample_rate, 16_000);
+        assert_eq!(first.start_seconds, Some(0.0));
+        assert!(first.time_seconds.is_none()); // interval row: no point time
+        // The word above each syllable, resolved through the parent tier.
+        assert_eq!(first.parent_label.as_deref(), Some("above"));
+        assert_eq!(first.speaker_name.as_deref(), Some("Alice"));
+        // The audio path is relative to the project root and resolvable.
+        assert!(project.root().join(&first.audio_relative_path).is_file());
+
+        // The unattributed bundle's rows carry no speaker rather than failing.
+        let b2 = rows.iter().find(|r| r.bundle_name == "b2").unwrap();
+        assert!(b2.speaker_id.is_none());
+        assert!(b2.speaker_name.is_none());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn annotation_rows_are_bundle_major_and_time_ordered() {
+        let root = unique_dir("annotation_rows_order");
+        let project = stress_project(&root);
+
+        let rows = project
+            .annotation_rows(&AnnotationQuery::default())
+            .unwrap();
+
+        // Every row of a bundle is contiguous — the property the Python
+        // iterator relies on to hold only one decoded file at a time.
+        let bundle_order: Vec<i64> =
+            rows.iter()
+                .map(|r| r.bundle_id)
+                .fold(Vec::new(), |mut acc, id| {
+                    if acc.last() != Some(&id) {
+                        acc.push(id);
+                    }
+                    acc
+                });
+        let mut deduped = bundle_order.clone();
+        deduped.dedup();
+        assert_eq!(bundle_order, deduped, "bundles must not interleave");
+        assert_eq!(bundle_order.len(), 2);
+
+        // Rows are grouped by tier within a bundle, and ascend in time within
+        // a tier — including point tiers, which come from the other table.
+        let tier_order: Vec<i64> = rows.iter().map(|r| r.tier_id).collect();
+        let mut tier_deduped = tier_order.clone();
+        tier_deduped.dedup();
+        assert_eq!(
+            tier_deduped.len(),
+            tier_order
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "tiers must not interleave"
+        );
+        for tier_id in tier_deduped {
+            let times: Vec<f64> = rows
+                .iter()
+                .filter(|r| r.tier_id == tier_id)
+                .map(|r| r.start_seconds.or(r.time_seconds).unwrap())
+                .collect();
+            assert!(
+                times.windows(2).all(|w| w[0] <= w[1]),
+                "times not ascending: {times:?}"
+            );
+        }
+
+        // Point rows fill `time_seconds` and leave the interval columns empty.
+        let point = rows.iter().find(|r| r.tier_name == "pulses").unwrap();
+        assert_eq!(point.tier_type, TierType::Point);
+        assert_eq!(point.time_seconds, Some(0.05));
+        assert!(point.start_seconds.is_none());
+        assert!(point.end_seconds.is_none());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn annotation_rows_filters_compose() {
+        let root = unique_dir("annotation_rows_filter");
+        let project = stress_project(&root);
+        let alice = project.speakers().unwrap()[0].id;
+
+        let by_label = project
+            .annotation_rows(&AnnotationQuery {
+                tier_name: Some("stress".to_string()),
+                labels: Some(vec!["S1".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_label.len(), 2);
+        assert!(by_label.iter().all(|r| r.label.as_deref() == Some("S1")));
+
+        let by_speaker = project
+            .annotation_rows(&AnnotationQuery {
+                tier_name: Some("stress".to_string()),
+                speaker_id: Some(alice),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_speaker.len(), 2);
+        assert!(by_speaker.iter().all(|r| r.bundle_name == "b1"));
+
+        // Filters compose (AND), not replace.
+        let both = project
+            .annotation_rows(&AnnotationQuery {
+                tier_name: Some("stress".to_string()),
+                labels: Some(vec!["S1".to_string()]),
+                speaker_id: Some(alice),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(both.len(), 1);
+
+        // An explicit empty label list matches nothing (and doesn't emit the
+        // `IN ()` SQLite would reject).
+        let none = project
+            .annotation_rows(&AnnotationQuery {
+                labels: Some(Vec::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(none.is_empty());
+
+        // An unknown tier name is an empty result, not an error.
+        let missing = project
+            .annotation_rows(&AnnotationQuery {
+                tier_name: Some("nope".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(missing.is_empty());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn annotation_rows_skips_reference_and_dense_tiers() {
+        let root = unique_dir("annotation_rows_sparse_only");
+        let _ = std::fs::remove_dir_all(&root);
+        let project = Project::create(&root, "sparse").unwrap();
+        let wav = root.join("s.wav");
+        write_short_wav(&wav, 16_000);
+        let bundle = project.add_bundle("b", &wav).unwrap();
+
+        let refs = project
+            .add_tier(&TierSpec::new(bundle, "links", TierType::Reference))
+            .unwrap();
+        project
+            .add_reference(&ReferenceSpec {
+                tier_id: refs,
+                target_kind: "bundle".to_string(),
+                target_id: bundle,
+                label: Some("self".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        project
+            .add_tier(&TierSpec::new(bundle, "f0", TierType::ContinuousNumeric))
+            .unwrap();
+
+        // Reference rows carry (target_kind, target_id) rather than a time
+        // window, and dense samples live in Parquet — neither belongs here.
+        let rows = project
+            .annotation_rows(&AnnotationQuery::default())
+            .unwrap();
+        assert!(rows.is_empty());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

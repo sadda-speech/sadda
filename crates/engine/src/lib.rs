@@ -41,14 +41,15 @@ pub use clinical::{
     PerturbationReport, abi, avqi, cpps, gne, h1_h2, hfno, hnr, hnr_d, perturbation,
 };
 pub use corpus::{
-    ASSIGNMENT_ROLES, ASSIGNMENT_STATUSES, AnnotatorProgress, Assignment, AssignmentSpec, Bundle,
-    BundleSpec, Calibration, ConcordanceSummary, Criterion, DerivedSignal, ExportSummary,
-    ImportSummary, Instrument, InstrumentSpec, Interval, IntervalSpec, LabelCheck, NOTEBOOK_KINDS,
-    NotebookEntry, NotebookEntrySpec, PairAgreement, Point, PointSpec, ProcessingRunKind,
-    ProcessingRunRow, ProcessingRunSpec, ProcessingRunStatus, ProgressCounts, Project, QaReport,
-    RecipeRun, Reference, ReferenceSpec, Rubric, RubricTier, RubricTierSnapshot, RubricVersion,
-    Session, SessionSpec, Speaker, SpeakerSpec, StatusDef, TARGET_STATUSES, Target, TargetSpec,
-    Tier, TierImpact, TierRows, TierSpec, TierType, VocabEntry,
+    ASSIGNMENT_ROLES, ASSIGNMENT_STATUSES, AnnotationQuery, AnnotationRow, AnnotatorProgress,
+    Assignment, AssignmentSpec, Bundle, BundleSpec, Calibration, ConcordanceSummary, Criterion,
+    DerivedSignal, ExportSummary, ImportSummary, Instrument, InstrumentSpec, Interval,
+    IntervalSpec, LabelCheck, NOTEBOOK_KINDS, NotebookEntry, NotebookEntrySpec, PairAgreement,
+    Point, PointSpec, ProcessingRunKind, ProcessingRunRow, ProcessingRunSpec, ProcessingRunStatus,
+    ProgressCounts, Project, QaReport, RecipeRun, Reference, ReferenceSpec, Rubric, RubricTier,
+    RubricTierSnapshot, RubricVersion, Session, SessionSpec, Speaker, SpeakerSpec, StatusDef,
+    TARGET_STATUSES, Target, TargetSpec, Tier, TierImpact, TierRows, TierSpec, TierType,
+    VocabEntry,
 };
 pub use criteria::expr::{Expr, SampledSignal, SignalSet};
 pub use criteria::{CriterionRule, Emit, EvalInterval, Proposal, Selector};
