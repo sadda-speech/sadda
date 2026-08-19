@@ -12,7 +12,18 @@ entry and the 2026-05-21 A2 entry.
 
 from __future__ import annotations
 
-from sadda import _native, align, asr, clinical, criteria, dsp, ml, refdist, tts
+from sadda import (
+    _native,
+    align,
+    asr,
+    clinical,
+    criteria,
+    dsp,
+    ml,
+    navigate,
+    refdist,
+    tts,
+)
 from sadda._stability import (
     ExperimentalAPIWarning,
     ProvisionalAPIWarning,
@@ -25,11 +36,14 @@ from sadda._stability import (
 
 __all__ = [
     "AgreementReport",
+    "AnnotationRow",
+    "AnnotationView",
     "AnnotatorProgress",
     "Assignment",
     "Audio",
     "AudioProbe",
     "Bundle",
+    "BundleView",
     "Calibration",
     "Citation",
     "ConcordanceSummary",
@@ -56,12 +70,15 @@ __all__ = [
     "RubricTierSnapshot",
     "RubricVersion",
     "SaddaWarning",
+    "Segment",
     "Session",
     "Speaker",
+    "SpeakerView",
     "StatusDef",
     "Target",
     "Tier",
     "TierImpact",
+    "TierView",
     "Timeline",
     "VocabEntry",
     "clinical",
@@ -72,6 +89,7 @@ __all__ = [
     "load_wav",
     "probe_wav",
     "ml",
+    "navigate",
     "new_project",
     "open_project",
     "provisional",
@@ -173,6 +191,18 @@ Calibration = stable(_native.Calibration)
 # Timeline navigation (cursor / view / selection) with a move-to / move-by API,
 # shared with the desktop app's keyboard navigation. New surface, so provisional.
 Timeline = provisional(_native.Timeline)
+
+# Corpus-navigation surface — the corpus-wide annotation query (`AnnotationRow`)
+# plus the walkable wrappers in `sadda.navigate`, which attach `iter_bundles` /
+# `bundle` / `iter_speakers` / `iter_annotations` / `annotations` to `Project`.
+# New surface, so provisional. See the 2026-08-18 DEVLOG entry.
+AnnotationRow = provisional(_native.AnnotationRow)
+AnnotationView = navigate.AnnotationView
+BundleView = navigate.BundleView
+Segment = navigate.Segment
+SpeakerView = navigate.SpeakerView
+TierView = navigate.TierView
+navigate._install()
 
 
 # [docs:sadda.Project.query]  — monkey-patched onto _native.Project below,

@@ -630,6 +630,135 @@ impl PyReference {
     }
 }
 
+/// One row of `Project.annotation_rows(...)`: a sparse annotation already
+/// joined to its bundle (name + audio path + sample rate), that bundle's
+/// speaker and session, and its parent annotation's label.
+///
+/// Time columns follow the tidy-CSV convention — an interval row fills
+/// `start_seconds` / `end_seconds` and leaves `time_seconds` `None`; a point
+/// row does the reverse. Read-only view.
+#[gen_stub_pyclass]
+#[pyclass(module = "sadda._native", name = "AnnotationRow", frozen)]
+struct PyAnnotationRow {
+    inner: sadda_engine::AnnotationRow,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyAnnotationRow {
+    /// Annotation id (unique within its tier type's table).
+    #[getter]
+    fn annotation_id(&self) -> i64 {
+        self.inner.annotation_id
+    }
+    /// Tier this annotation belongs to.
+    #[getter]
+    fn tier_id(&self) -> i64 {
+        self.inner.tier_id
+    }
+    /// Tier name.
+    #[getter]
+    fn tier_name(&self) -> String {
+        self.inner.tier_name.clone()
+    }
+    /// Tier type — always `"interval"` or `"point"`.
+    #[getter]
+    fn tier_type(&self) -> &'static str {
+        self.inner.tier_type.as_str()
+    }
+    /// Bundle the tier hangs off.
+    #[getter]
+    fn bundle_id(&self) -> i64 {
+        self.inner.bundle_id
+    }
+    /// Bundle name.
+    #[getter]
+    fn bundle_name(&self) -> String {
+        self.inner.bundle_name.clone()
+    }
+    /// Audio path relative to the project root.
+    #[getter]
+    fn audio_relative_path(&self) -> String {
+        self.inner.audio_relative_path.clone()
+    }
+    /// The bundle audio's sample rate in Hz.
+    #[getter]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate
+    }
+    /// Interval start in seconds; `None` on a point row.
+    #[getter]
+    fn start_seconds(&self) -> Option<f64> {
+        self.inner.start_seconds
+    }
+    /// Interval end in seconds; `None` on a point row.
+    #[getter]
+    fn end_seconds(&self) -> Option<f64> {
+        self.inner.end_seconds
+    }
+    /// Point time in seconds; `None` on an interval row.
+    #[getter]
+    fn time_seconds(&self) -> Option<f64> {
+        self.inner.time_seconds
+    }
+    /// Label string.
+    #[getter]
+    fn label(&self) -> Option<String> {
+        self.inner.label.clone()
+    }
+    /// Parent annotation id in the parent tier, if the tier has one.
+    #[getter]
+    fn parent_annotation_id(&self) -> Option<i64> {
+        self.inner.parent_annotation_id
+    }
+    /// The parent annotation's label, resolved through the parent tier's type.
+    #[getter]
+    fn parent_label(&self) -> Option<String> {
+        self.inner.parent_label.clone()
+    }
+    /// Rubric status, or `None` for an untouched annotation.
+    #[getter]
+    fn status(&self) -> Option<String> {
+        self.inner.status.clone()
+    }
+    /// Free-text note.
+    #[getter]
+    fn note(&self) -> Option<String> {
+        self.inner.note.clone()
+    }
+    /// Freeform JSON payload (stored as text).
+    #[getter]
+    fn extra(&self) -> Option<String> {
+        self.inner.extra.clone()
+    }
+    /// Speaker behind the bundle, if set.
+    #[getter]
+    fn speaker_id(&self) -> Option<i64> {
+        self.inner.speaker_id
+    }
+    /// That speaker's name, if set.
+    #[getter]
+    fn speaker_name(&self) -> Option<String> {
+        self.inner.speaker_name.clone()
+    }
+    /// Session the bundle belongs to, if set.
+    #[getter]
+    fn session_id(&self) -> Option<i64> {
+        self.inner.session_id
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AnnotationRow(bundle={:?}, tier={:?}, label={:?}, start={:?}, time={:?})",
+            self.inner.bundle_name,
+            self.inner.tier_name,
+            self.inner.label,
+            self.inner.start_seconds,
+            self.inner.time_seconds,
+        )
+    }
+}
+
 /// The project's annotation rubric (one per project): guidelines + the
 /// allowed status vocabulary + per-tier controlled vocabularies. Read-only
 /// view; create/update via `Project.set_rubric(...)`.
@@ -2461,6 +2590,43 @@ impl PyProject {
         self.inner
             .points(tier_id)
             .map(|rs| rs.into_iter().map(|inner| PyPoint { inner }).collect())
+            .map_err(engine_err_to_py)
+    }
+
+    /// The corpus-wide annotation query: every sparse interval / point
+    /// annotation matching the filters, joined in one SQL pass to its bundle
+    /// (name + audio path + sample rate), that bundle's speaker and session,
+    /// and its parent annotation's label.
+    ///
+    /// Every filter is optional and they compose (AND). `label=[]` matches
+    /// nothing; `label=None` matches any label. Rows come back bundle-major —
+    /// ordered by `(bundle_id, tier_id, time, annotation_id)` — so a consumer
+    /// walking the result only needs one decoded audio file in memory at a
+    /// time. Reference and dense tiers are never matched.
+    ///
+    /// Prefer the `iter_annotations` / `annotations` wrappers, which build on
+    /// this and hand back rich objects or a `polars.DataFrame`.
+    #[pyo3(signature = (*, tier=None, label=None, bundle_id=None, speaker_id=None))]
+    fn annotation_rows(
+        &self,
+        tier: Option<String>,
+        label: Option<Vec<String>>,
+        bundle_id: Option<i64>,
+        speaker_id: Option<i64>,
+    ) -> PyResult<Vec<PyAnnotationRow>> {
+        let query = sadda_engine::AnnotationQuery {
+            tier_name: tier,
+            labels: label,
+            bundle_id,
+            speaker_id,
+        };
+        self.inner
+            .annotation_rows(&query)
+            .map(|rs| {
+                rs.into_iter()
+                    .map(|inner| PyAnnotationRow { inner })
+                    .collect()
+            })
             .map_err(engine_err_to_py)
     }
 
@@ -4807,6 +4973,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyInterval>()?;
     m.add_class::<PyPoint>()?;
     m.add_class::<PyReference>()?;
+    m.add_class::<PyAnnotationRow>()?;
     m.add_class::<PyRubric>()?;
     m.add_class::<PyFigureStyle>()?;
     m.add_class::<PyStatusDef>()?;

@@ -49,6 +49,12 @@ Project loaders live at the top of the `sadda` package:
         - add_reference
         - references_for
         - query
+        - annotation_rows
+        - iter_bundles
+        - bundle
+        - iter_speakers
+        - iter_annotations
+        - annotations
         - write_continuous_numeric
         - write_continuous_vector
         - write_categorical_sampled
@@ -87,6 +93,8 @@ Project loaders live at the top of the `sadda` package:
 
 ::: sadda.Reference
 
+::: sadda.AnnotationRow
+
 ::: sadda.DerivedSignal
 
 ::: sadda.Speaker
@@ -100,3 +108,31 @@ Project loaders live at the top of the `sadda` package:
 ::: sadda.ProcessingRun
 
 ::: sadda.Citation
+
+## Navigation
+
+The walkable layer over the frozen rows above: objects that know which project
+they came from, so a corpus can be traversed instead of id-joined by hand. See the
+[2026-08-18 DEVLOG entry](https://github.com/sadda-speech/sadda/blob/main/DEVLOG.md)
+for the design. PROVISIONAL tier.
+
+Audio is decoded lazily and one file at a time: `iter_annotations` walks a
+corpus bundle-major, holding a single decoded WAV however many segments it
+yields — provided the segments are consumed rather than accumulated. A whole
+file is decoded even for a short excerpt; the windowed reader that would fix
+that is still deferred.
+
+::: sadda.navigate
+    options:
+      show_root_heading: false
+      members: []
+
+::: sadda.BundleView
+
+::: sadda.TierView
+
+::: sadda.AnnotationView
+
+::: sadda.Segment
+
+::: sadda.SpeakerView

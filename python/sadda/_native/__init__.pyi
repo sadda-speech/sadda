@@ -9,6 +9,7 @@ import pathlib
 import typing
 __all__ = [
     "AgreementReport",
+    "AnnotationRow",
     "AnnotatorProgress",
     "Assignment",
     "Audio",
@@ -158,6 +159,119 @@ class AgreementReport:
     def frame_step_seconds(self) -> builtins.float:
         r"""
         The frame step used (seconds).
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class AnnotationRow:
+    r"""
+    One row of `Project.annotation_rows(...)`: a sparse annotation already
+    joined to its bundle (name + audio path + sample rate), that bundle's
+    speaker and session, and its parent annotation's label.
+    
+    Time columns follow the tidy-CSV convention — an interval row fills
+    `start_seconds` / `end_seconds` and leaves `time_seconds` `None`; a point
+    row does the reverse. Read-only view.
+    """
+    @property
+    def annotation_id(self) -> builtins.int:
+        r"""
+        Annotation id (unique within its tier type's table).
+        """
+    @property
+    def tier_id(self) -> builtins.int:
+        r"""
+        Tier this annotation belongs to.
+        """
+    @property
+    def tier_name(self) -> builtins.str:
+        r"""
+        Tier name.
+        """
+    @property
+    def tier_type(self) -> builtins.str:
+        r"""
+        Tier type — always `"interval"` or `"point"`.
+        """
+    @property
+    def bundle_id(self) -> builtins.int:
+        r"""
+        Bundle the tier hangs off.
+        """
+    @property
+    def bundle_name(self) -> builtins.str:
+        r"""
+        Bundle name.
+        """
+    @property
+    def audio_relative_path(self) -> builtins.str:
+        r"""
+        Audio path relative to the project root.
+        """
+    @property
+    def sample_rate(self) -> builtins.int:
+        r"""
+        The bundle audio's sample rate in Hz.
+        """
+    @property
+    def start_seconds(self) -> typing.Optional[builtins.float]:
+        r"""
+        Interval start in seconds; `None` on a point row.
+        """
+    @property
+    def end_seconds(self) -> typing.Optional[builtins.float]:
+        r"""
+        Interval end in seconds; `None` on a point row.
+        """
+    @property
+    def time_seconds(self) -> typing.Optional[builtins.float]:
+        r"""
+        Point time in seconds; `None` on an interval row.
+        """
+    @property
+    def label(self) -> typing.Optional[builtins.str]:
+        r"""
+        Label string.
+        """
+    @property
+    def parent_annotation_id(self) -> typing.Optional[builtins.int]:
+        r"""
+        Parent annotation id in the parent tier, if the tier has one.
+        """
+    @property
+    def parent_label(self) -> typing.Optional[builtins.str]:
+        r"""
+        The parent annotation's label, resolved through the parent tier's type.
+        """
+    @property
+    def status(self) -> typing.Optional[builtins.str]:
+        r"""
+        Rubric status, or `None` for an untouched annotation.
+        """
+    @property
+    def note(self) -> typing.Optional[builtins.str]:
+        r"""
+        Free-text note.
+        """
+    @property
+    def extra(self) -> typing.Optional[builtins.str]:
+        r"""
+        Freeform JSON payload (stored as text).
+        """
+    @property
+    def speaker_id(self) -> typing.Optional[builtins.int]:
+        r"""
+        Speaker behind the bundle, if set.
+        """
+    @property
+    def speaker_name(self) -> typing.Optional[builtins.str]:
+        r"""
+        That speaker's name, if set.
+        """
+    @property
+    def session_id(self) -> typing.Optional[builtins.int]:
+        r"""
+        Session the bundle belongs to, if set.
         """
     def __repr__(self) -> builtins.str: ...
 
@@ -1455,6 +1569,22 @@ class Project:
     def points(self, tier_id: builtins.int) -> builtins.list[Point]:
         r"""
         Lists points for a tier in (time_seconds, id) order.
+        """
+    def annotation_rows(self, *, tier: typing.Optional[builtins.str] = None, label: typing.Optional[typing.Sequence[builtins.str]] = None, bundle_id: typing.Optional[builtins.int] = None, speaker_id: typing.Optional[builtins.int] = None) -> builtins.list[AnnotationRow]:
+        r"""
+        The corpus-wide annotation query: every sparse interval / point
+        annotation matching the filters, joined in one SQL pass to its bundle
+        (name + audio path + sample rate), that bundle's speaker and session,
+        and its parent annotation's label.
+        
+        Every filter is optional and they compose (AND). `label=[]` matches
+        nothing; `label=None` matches any label. Rows come back bundle-major —
+        ordered by `(bundle_id, tier_id, time, annotation_id)` — so a consumer
+        walking the result only needs one decoded audio file in memory at a
+        time. Reference and dense tiers are never matched.
+        
+        Prefer the `iter_annotations` / `annotations` wrappers, which build on
+        this and hand back rich objects or a `polars.DataFrame`.
         """
     def add_reference(self, tier_id: builtins.int, target_kind: builtins.str, target_id: builtins.int, *, label: typing.Optional[builtins.str] = None, parent_annotation_id: typing.Optional[builtins.int] = None, extra: typing.Optional[builtins.str] = None) -> builtins.int:
         r"""
